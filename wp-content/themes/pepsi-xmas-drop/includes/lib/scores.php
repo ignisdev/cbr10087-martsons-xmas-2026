@@ -227,6 +227,18 @@ add_action( 'gform_pre_submission', function ( $form ) {
 			continue;
 		}
 
+		// Proof-of-purchase photo URL captured from the Photo form (see
+		// gform_after_submission below). Always overwritten so a client
+		// can't post its own URL into the field.
+		if ( $param === 'photo' ) {
+			$photo_url = '';
+			if ( session_id() !== '' || ( ! headers_sent() && session_start() ) ) {
+				$photo_url = isset( $_SESSION['pf_photo_url'] ) ? (string) $_SESSION['pf_photo_url'] : '';
+			}
+			$_POST[ 'input_' . $field_id ] = $photo_url;
+			continue;
+		}
+
 		// Inject the completion token from session if the field is empty.
 		// gform_field_value_score pre-populates at render time, but GF AJAX
 		// submissions drop the page query string so $_GET['token'] is gone by
@@ -252,6 +264,44 @@ add_action( 'gform_pre_submission', function ( $form ) {
 		}
 	}
 }, 5 ); // priority 5 — runs before the score-token consumer at default 10
+
+/**
+ * Latch the uploaded photo URL from the BPM `photo` form into the session so
+ * the claim form's hidden `photo` field (inputName='photo') can carry it onto
+ * the winner's claim entry — see the pre-submission handler above.
+ *
+ * GF stores fileupload values as a JSON array of URLs (or a plain URL on
+ * older single-file fields); we keep the first URL.
+ */
+add_action( 'gform_after_submission', function ( $entry, $form ) {
+	$photo_form_id = function_exists( 'pf_resolve_gf_id' ) ? (int) pf_resolve_gf_id( 'photo' ) : 0;
+	if ( $photo_form_id <= 0 || (int) ( $form['id'] ?? 0 ) !== $photo_form_id ) {
+		return;
+	}
+
+	$url = '';
+	foreach ( (array) ( $form['fields'] ?? [] ) as $field ) {
+		if ( strtolower( (string) ( $field->type ?? '' ) ) !== 'fileupload' ) {
+			continue;
+		}
+		$raw = (string) rgar( $entry, (string) $field->id );
+		if ( $raw === '' ) {
+			continue;
+		}
+		$decoded = json_decode( $raw, true );
+		$url     = is_array( $decoded ) ? (string) reset( $decoded ) : $raw;
+		if ( $url !== '' ) {
+			break;
+		}
+	}
+
+	if ( session_id() === '' && ! headers_sent() ) {
+		session_start();
+	}
+	if ( session_id() !== '' ) {
+		$_SESSION['pf_photo_url'] = esc_url_raw( $url );
+	}
+}, 10, 2 );
 
 /**
  * Intercept form 3 before submission.

@@ -807,7 +807,7 @@ add_action( 'init', function () {
 	foreach ( [
 		'pf_force_cash_entry', 'pf_player_first_name',
 		'pf_player_last_name', 'pf_rest_nonce', 'pf_rest_nonce_ts',
-		'pf_completion_token',
+		'pf_completion_token', 'pf_photo_url',
 	] as $pf_reset_key ) {
 		unset( $_SESSION[ $pf_reset_key ] );
 	}

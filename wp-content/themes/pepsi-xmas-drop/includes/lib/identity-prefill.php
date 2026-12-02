@@ -272,3 +272,61 @@ add_action( 'init', function () {
 	add_filter( "gform_pre_validation_{$claim_form_id}", $prefill );
 	add_filter( "gform_admin_pre_render_{$claim_form_id}", $prefill );
 } );
+
+/* ── 3. Photo form: stamp identity onto the hidden fields ─────────────────── */
+
+/**
+ * The BPM `photo` form has hidden First Name / Last Name / Email fields so
+ * each upload can be tied to a player. Fill them server-side at submission
+ * from the age-gate identity in session — always overwritten, so nothing the
+ * client posts (or a `?param=`) can change them.
+ *
+ * Fields are identified by inputName (`first_name`, `last_name`, `email`) or,
+ * failing that, by label ("First Name", "Last Name", "Email"), so the same
+ * code works on both promos without hardcoded IDs.
+ */
+/**
+ * Map the photo form's hidden identity fields to their IDs.
+ *
+ * @return array{first_name?:int,last_name?:int,email?:int}
+ */
+function pf_photo_identity_fields( array $form ): array {
+	$keys   = [ 'first_name', 'last_name', 'email' ];
+	$labels = [
+		'first name' => 'first_name',
+		'last name'  => 'last_name',
+		'email'      => 'email',
+	];
+	$out = [];
+	foreach ( (array) ( $form['fields'] ?? [] ) as $field ) {
+		if ( strtolower( (string) ( $field->type ?? '' ) ) !== 'hidden' ) {
+			continue;
+		}
+		$key = strtolower( trim( (string) ( $field->inputName ?? '' ) ) );
+		if ( ! in_array( $key, $keys, true ) ) {
+			$key = $labels[ strtolower( trim( (string) ( $field->label ?? '' ) ) ) ] ?? '';
+		}
+		if ( $key !== '' && ! isset( $out[ $key ] ) ) {
+			$out[ $key ] = (int) $field->id;
+		}
+	}
+	return $out;
+}
+
+add_action( 'gform_pre_submission', function ( $form ) {
+	$photo_form_id = function_exists( 'pf_resolve_gf_id' ) ? (int) pf_resolve_gf_id( 'photo' ) : 0;
+	if ( $photo_form_id <= 0 || (int) ( $form['id'] ?? 0 ) !== $photo_form_id ) {
+		return;
+	}
+
+	$id = pf_id_get();
+	$values = [
+		'first_name' => $id['first'],
+		'last_name'  => $id['last'],
+		'email'      => is_email( $id['email'] ) ? $id['email'] : '',
+	];
+
+	foreach ( pf_photo_identity_fields( $form ) as $key => $field_id ) {
+		$_POST[ 'input_' . $field_id ] = $values[ $key ];
+	}
+}, 5 );
