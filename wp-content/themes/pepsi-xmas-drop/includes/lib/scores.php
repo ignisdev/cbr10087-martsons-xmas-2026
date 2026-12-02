@@ -266,6 +266,40 @@ add_action( 'gform_pre_submission', function ( $form ) {
 }, 5 ); // priority 5 — runs before the score-token consumer at default 10
 
 /**
+ * Admin: render the claim form's hidden `photo` URL like a native GF file
+ * upload column — the doctype image icon linking to the file — instead of
+ * the raw URL text. Entries list + entry detail; exports keep the URL.
+ */
+function pf_claim_photo_admin_html( $value, $form_id, $field ) {
+	if ( ! is_admin() || ! is_object( $field ) || strtolower( trim( (string) ( $field->inputName ?? '' ) ) ) !== 'photo' ) {
+		return $value;
+	}
+	if ( (int) $form_id !== ( function_exists( 'pf_claim_form_id' ) ? (int) pf_claim_form_id() : 0 ) ) {
+		return $value;
+	}
+	$url = esc_url( trim( wp_strip_all_tags( (string) $value ) ) );
+	if ( $url === '' || ! class_exists( 'GFCommon' ) ) {
+		return $value;
+	}
+	return sprintf(
+		'<a href="%1$s" target="_blank" rel="noopener" title="%2$s"><img src="%3$s" alt=""></a>',
+		$url,
+		esc_attr__( 'Click to view', 'gravityforms' ),
+		esc_url( GFCommon::get_base_url() . '/images/doctypes/icon_image.gif' )
+	);
+}
+
+add_filter( 'gform_entries_field_value', function ( $value, $form_id, $field_id ) {
+	$form = class_exists( 'GFAPI' ) ? GFAPI::get_form( (int) $form_id ) : null;
+	$field = $form ? GFAPI::get_field( $form, $field_id ) : null;
+	return pf_claim_photo_admin_html( $value, $form_id, $field );
+}, 10, 3 );
+
+add_filter( 'gform_entry_field_value', function ( $value, $field, $entry, $form ) {
+	return pf_claim_photo_admin_html( $value, (int) ( $form['id'] ?? 0 ), $field );
+}, 10, 4 );
+
+/**
  * Latch the uploaded photo URL from the BPM `photo` form into the session so
  * the claim form's hidden `photo` field (inputName='photo') can carry it onto
  * the winner's claim entry — see the pre-submission handler above.
