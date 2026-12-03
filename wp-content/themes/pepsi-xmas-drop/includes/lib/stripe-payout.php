@@ -3026,8 +3026,15 @@ function pf_handle_stripe_v2_webhook( $event, string $event_id, string $type, $o
 // in `pending` with no OutboundPayment and pays any whose bank capability is
 // now active. pf_v2_execute_payout() holds the atomic pending→processing lock,
 // so this can't double-pay alongside the webhook or browser return.
+//
+// Each entry gets PF_V2_PAYOUT_RETRY_MAX payout attempts. Waiting on the bank
+// capability (still onboarding) doesn't count. After the last failed attempt
+// the entry is set to `failed` (winner goes to support; recovery SQL in
+// CLAUDE.md resets it to `pending`), so a stuck entry stops filling the logs.
 
-const PF_V2_PAYOUT_RETRY_HOOK = 'pf_v2_payout_retry';
+const PF_V2_PAYOUT_RETRY_HOOK     = 'pf_v2_payout_retry';
+const PF_V2_PAYOUT_RETRY_MAX      = 3;
+const PF_V2_PAYOUT_RETRY_ATTEMPTS = 'pf_v2_retry_attempts';
 
 add_filter( 'cron_schedules', static function ( $schedules ) {
 	$schedules['pf_ten_minutes'] = [ 'interval' => 600, 'display' => 'Every 10 minutes' ];
@@ -3101,14 +3108,55 @@ function pf_v2_payout_retry_run( int $limit = 20 ): array {
 			$gf_entry_id,
 			$is_livemode
 		);
-		$out['results'][ $prize_entry_id ] = $result['status'];
-		if ( $result['status'] === 'ok' ) {
+		$status = (string) $result['status'];
+		$out['results'][ $prize_entry_id ] = $status;
+		if ( $status === 'ok' ) {
 			$out['paid']++;
 		}
-		error_log( sprintf(
-			'PF FLOW stripe_v2 retry_cron: prize_entry_id=%d result=%s obp_id=%s',
-			$prize_entry_id, $result['status'], $result['obp_id'] ?? ''
-		) );
+
+		$attempts = (array) get_option( PF_V2_PAYOUT_RETRY_ATTEMPTS, [] );
+		$exhausted = false;
+		if ( $status === 'ok' || $status === 'already_done' ) {
+			unset( $attempts[ $prize_entry_id ] );
+		} else {
+			$attempts[ $prize_entry_id ] = (int) ( $attempts[ $prize_entry_id ] ?? 0 ) + 1;
+			if ( $attempts[ $prize_entry_id ] >= PF_V2_PAYOUT_RETRY_MAX ) {
+				$tries = $attempts[ $prize_entry_id ];
+				unset( $attempts[ $prize_entry_id ] );
+				// Only flips an entry still sitting in `pending` with no OBP —
+				// never touches one another path has since paid or settled.
+				$flipped = $wpdb->query( $wpdb->prepare(
+					"UPDATE {$table} SET stripe_payout_status = 'failed'
+					 WHERE id = %d AND stripe_payout_status = 'pending'
+					   AND ( stripe_outbound_payment_id IS NULL OR stripe_outbound_payment_id = '' )",
+					$prize_entry_id
+				) );
+				if ( $flipped ) {
+					$exhausted = true;
+					$out['results'][ $prize_entry_id ] = 'retry_exhausted';
+					pf_log_stripe_event(
+						pf_get_prize_entry_competition_id( $prize_entry_id ),
+						'stripe_v2_retry_exhausted',
+						sprintf( 'Payout retry gave up after %d attempts; entry set to failed.', $tries ),
+						'error',
+						[
+							'prize_entry_id'       => $prize_entry_id,
+							'stripe_account_id_v2' => $account_id,
+							'attempts'             => $tries,
+							'last_result'          => $status,
+						]
+					);
+				}
+			}
+		}
+		update_option( PF_V2_PAYOUT_RETRY_ATTEMPTS, $attempts, false );
+
+		if ( $status === 'ok' || $exhausted || pf_is_debug_panel_visible() ) {
+			error_log( sprintf(
+				'PF FLOW stripe_v2 retry_cron: prize_entry_id=%d result=%s obp_id=%s',
+				$prize_entry_id, $exhausted ? 'retry_exhausted(' . $status . ')' : $status, $result['obp_id'] ?? ''
+			) );
+		}
 	}
 
 	return $out;
