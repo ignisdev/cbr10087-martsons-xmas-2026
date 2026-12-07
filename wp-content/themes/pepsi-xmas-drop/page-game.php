@@ -24,7 +24,10 @@ $tap_hint_image_url   = $images_uri . '/hand.png';
 // The on-page debug bar only shows when Settings → PF Debug is ticked — being
 // a logged-in admin is not enough here, so admins see the real game UI by
 // default. (pf_is_debug_panel_visible() still governs other admin surfaces.)
-$pf_debug_active = defined( 'PF_DEBUG_OPTION' ) && (int) get_option( PF_DEBUG_OPTION, 0 ) === 1;
+// Admins only, even with the option on: the PERFECT RUN / ASSIST buttons win
+// real prizes, and the option alone used to show them to every visitor.
+$pf_debug_active = defined( 'PF_DEBUG_OPTION' ) && (int) get_option( PF_DEBUG_OPTION, 0 ) === 1
+	&& is_user_logged_in() && current_user_can( 'manage_options' );
 
 if ( $pf_debug_active && function_exists( 'pf_peek_current_minute_prize' ) ) {
 	$pf_debug_competition_id = function_exists( 'pf_resolve_competition_id' )

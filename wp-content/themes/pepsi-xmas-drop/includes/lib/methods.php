@@ -120,6 +120,32 @@ add_filter( 'script_loader_tag', function ( $tag, $handle ) {
 
 const PF_DEBUG_OPTION = 'pf_debug_panel_enabled';
 
+// Audit every change to the debug panel option: who (or WP-CLI / system) and
+// old → new. update_option_* only fires when the value actually changes.
+add_action( 'update_option_' . PF_DEBUG_OPTION, static function ( $old, $new ) {
+	pf_log_debug_panel_toggle( $old, $new );
+}, 10, 2 );
+add_action( 'add_option_' . PF_DEBUG_OPTION, static function ( $option, $value ) {
+	pf_log_debug_panel_toggle( 0, $value );
+}, 10, 2 );
+
+function pf_log_debug_panel_toggle( $old, $new ): void {
+	$old = (int) $old === 1 ? 1 : 0;
+	$new = (int) $new === 1 ? 1 : 0;
+	if ( $old === $new || ! class_exists( 'BPM_Audit_Logger' ) ) {
+		return;
+	}
+	$user  = function_exists( 'wp_get_current_user' ) ? wp_get_current_user() : null;
+	$login = ( $user && $user->exists() ) ? (string) $user->user_login : 'system (no logged-in user, e.g. WP-CLI)';
+	BPM_Audit_Logger::log(
+		function_exists( 'pf_resolve_competition_id' ) ? (int) pf_resolve_competition_id() : 0,
+		'pf_debug_panel_toggled',
+		sprintf( 'PF Debug panel switched %s by %s.', $new ? 'ON' : 'off', $login ),
+		$new ? 'warning' : 'info',
+		[ 'old' => $old, 'new' => $new, 'user_login' => $login ]
+	);
+}
+
 /**
  * Toggle for the on-page PF DEBUG panel + any other "is this dev?" surfaces.
  *
@@ -276,13 +302,12 @@ function pf_debug_admin_render(): void {
 								value="1"
 								<?php checked( $enabled ); ?>
 							>
-							Show the PF DEBUG panel to <strong>everyone</strong> on <code>/game/</code>.
+							Show the PF DEBUG panel on <code>/game/</code> to logged-in admins.
 						</label>
 						<p class="description">
-							Admins (<code>manage_options</code>) always see the panel regardless of this toggle.
-							Leave this <strong>off</strong> on production unless you're actively running a
-							live demo or stakeholder walkthrough — the panel exposes the prize-window state
-							and the WIN-ASSIST / WIDE shot triggers.
+							Never shown to the public. Leave this <strong>off</strong> on production — the
+							PERFECT RUN / ASSIST buttons win real prize slots. Every change is written to the
+							BPM audit log (<code>pf_debug_panel_toggled</code>).
 						</p>
 					</td>
 				</tr>

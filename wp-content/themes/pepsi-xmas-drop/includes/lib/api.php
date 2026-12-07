@@ -245,6 +245,9 @@ function pf_api_session_start( WP_REST_Request $req ): WP_REST_Response {
 		'completed'     => false,
 		'competition_id'=> pf_resolve_competition_id(),
 		'route'         => pf_current_route(),
+		// Logged-in admin (REST cookie auth via X-WP-Nonce) — tags the run's
+		// log lines admin=1 so staff test runs can be told apart from players.
+		'admin'         => is_user_logged_in() && current_user_can( 'manage_options' ),
 	];
 	set_transient( 'pf_session_' . $token, $session, PF_SESSION_TTL );
 	if ( function_exists( 'pf_flow_mark_step' ) ) {
@@ -489,7 +492,7 @@ function pf_api_drop_attempt( WP_REST_Request $req ): WP_REST_Response {
 
 	if ( $piece === PF_DROP_KILLER_PIECE || $run_over ) {
 		error_log( sprintf(
-			'PF FLOW drop/attempt: now=%s piece=%d killer=%s drop_x=%.4f offset=%.4f tol=%.4f slot=%s outcome=%s reason=%s prize_entry_id=%d',
+			'PF FLOW drop/attempt: now=%s piece=%d killer=%s drop_x=%.4f offset=%.4f tol=%.4f slot=%s outcome=%s reason=%s prize_entry_id=%d admin=%d',
 			current_time( 'mysql' ),
 			$piece,
 			$piece === PF_DROP_KILLER_PIECE ? 'yes' : 'no',
@@ -499,7 +502,8 @@ function pf_api_drop_attempt( WP_REST_Request $req ): WP_REST_Response {
 			$is_winning_slot ? 'yes' : 'no',
 			$outcome,
 			$decision['reason'],
-			(int) ( $session['prize']['prize_entry_id'] ?? 0 )
+			(int) ( $session['prize']['prize_entry_id'] ?? 0 ),
+			! empty( $session['admin'] ) ? 1 : 0
 		) );
 	}
 
