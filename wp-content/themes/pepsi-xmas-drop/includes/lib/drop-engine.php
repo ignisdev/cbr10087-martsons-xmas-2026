@@ -61,10 +61,13 @@ const PF_DROP_FAIL_STYLES = [ 'tip', 'roll', 'bounce' ];
  */
 function pf_drop_levels(): array {
 	$levels = [
-		1 => [ 'rows' => [ 0 ], 'speed' => 0.90, 'tolerance' => 0.170 ],
-		2 => [ 'rows' => [ 1 ], 'speed' => 1.30, 'tolerance' => 0.090 ],
-		3 => [ 'rows' => [ 2 ], 'speed' => 1.80, 'tolerance' => 0.065 ],
-		4 => [ 'rows' => [ 3 ], 'speed' => 2.40, 'tolerance' => 0.045 ],
+		// Tolerances loosened 2026-12-07 (option C): real players reached the
+		// star on ~2% of runs at 0.170/0.090/0.065/0.045, so most prize slots
+		// went unwon. Modelled from logged misses: ~22–27% now reach the star.
+		1 => [ 'rows' => [ 0 ], 'speed' => 0.90, 'tolerance' => 0.250 ],
+		2 => [ 'rows' => [ 1 ], 'speed' => 1.30, 'tolerance' => 0.180 ],
+		3 => [ 'rows' => [ 2 ], 'speed' => 1.80, 'tolerance' => 0.130 ],
+		4 => [ 'rows' => [ 3 ], 'speed' => 2.40, 'tolerance' => 0.090 ],
 	];
 	return function_exists( 'apply_filters' ) ? (array) apply_filters( 'pf_drop_levels', $levels ) : $levels;
 }
