@@ -66,7 +66,8 @@ $prize_amount_label = function_exists( 'pf_prize_display_phrase' )
 			// hidden field makes sure pf_pre_submission still sees the id and
 			// arms the claim transient. Inserted via JS so it lands inside the
 			// rendered <form> element regardless of GF wrapper markup.
-			$forced_force_id = isset( $_REQUEST['pf_force_cash_entry'] ) ? (int) $_REQUEST['pf_force_cash_entry'] : 0;
+			// Admin-only: the helper returns 0 for everyone else.
+			$forced_force_id = function_exists( 'pf_get_forced_cash_entry_id' ) ? pf_get_forced_cash_entry_id() : 0;
 			if ( $forced_force_id > 0 ) :
 				?>
 				<script>

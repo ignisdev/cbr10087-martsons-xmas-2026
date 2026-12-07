@@ -27,13 +27,12 @@ add_action( 'template_redirect', function (): void {
 // ── GF hooks ─────────────────────────────────────────────────────────────────
 
 /**
- * Gate for the forced-cash debug path — both the display in
- * pf_get_congrats_prize_info() and the claim arm in pf_pre_submission.
- *
- * NOTE: this is intentionally permissive on production so non-admin testers
- * can complete the full Stripe payout flow end-to-end. Anyone hitting
- * ?pf_force_cash_entry=N against an unclaimed entry id will receive a payout,
- * so leave only the entries you want claimable in an `claimed=0` state.
+ * Gate for the forced-cash debug path — the display in
+ * pf_get_congrats_prize_info(), the claim arm in pf_pre_submission, the claim
+ * validator and the congrats flow-guard bypass all go through
+ * pf_get_forced_cash_entry_id(), which returns 0 unless the request comes from
+ * a logged-in admin (manage_options). ?pf_force_cash_entry=N claims a real,
+ * payable slot without playing, so it must never be reachable by the public.
  *
  * Reads $_REQUEST so the gate stays open for both the GET that renders the
  * congrats page AND the POST that GF fires when the claim form submits — GF
@@ -54,6 +53,11 @@ function pf_is_forced_cash_test_allowed(): bool {
  * Returns 0 when no forced-cash id is in play.
  */
 function pf_get_forced_cash_entry_id(): int {
+	// Admins only. Checked before the PHP session is touched so a public
+	// request can neither arm the path nor read a latched id.
+	if ( ! function_exists( 'current_user_can' ) || ! is_user_logged_in() || ! current_user_can( 'manage_options' ) ) {
+		return 0;
+	}
 	$from_req = isset( $_REQUEST['pf_force_cash_entry'] ) ? (int) $_REQUEST['pf_force_cash_entry'] : 0;
 	if ( $from_req > 0 ) {
 		// Latch the value so subsequent requests in this session see it too.
@@ -408,6 +412,16 @@ add_action( 'gform_pre_submission', function ( array $form ): void {
 						$claim_key
 					)
 				);
+				// Audit trail: BPM records the admin's user id + IP on the row.
+				if ( class_exists( 'BPM_Audit_Logger' ) ) {
+					BPM_Audit_Logger::log(
+						(int) ( $prize['competition_id'] ?? 0 ),
+						'pf_forced_cash_armed',
+						'Forced-cash debug claim armed by an admin.',
+						'warning',
+						[ 'prize_entry_id' => (int) $prize['id'], 'prize_type' => $actual_type ]
+					);
+				}
 				return;
 			}
 		}
