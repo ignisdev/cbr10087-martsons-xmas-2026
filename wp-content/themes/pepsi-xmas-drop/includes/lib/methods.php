@@ -255,10 +255,16 @@ function pf_debug_admin_render(): void {
 	?>
 	<div class="wrap">
 		<h1>PF Debug</h1>
-		<p>Toggle the on-page <strong>PF DEBUG</strong> panel (PERFECT SHOT / WIN-ASSIST / WIDE / RUN SELF-TEST) on <code>/game/</code>, plus the gated win-flow self-test endpoint.</p>
 		<form method="post" action="options.php">
 			<?php settings_fields( 'pf_debug_settings' ); ?>
 			<table class="form-table" role="presentation">
+				<?php
+				// The on-page debug panel toggle is hidden unless wp-config.php
+				// defines PF_SHOW_DEBUG_TOGGLE (file access only). While hidden the
+				// field isn't posted, so every Save here writes the option back to
+				// 0 — the panel can't be left on by accident.
+				if ( defined( 'PF_SHOW_DEBUG_TOGGLE' ) && PF_SHOW_DEBUG_TOGGLE ) :
+					?>
 				<tr>
 					<th scope="row"><label for="<?php echo esc_attr( PF_DEBUG_OPTION ); ?>">Show debug panel</label></th>
 					<td>
@@ -280,6 +286,7 @@ function pf_debug_admin_render(): void {
 						</p>
 					</td>
 				</tr>
+				<?php endif; ?>
 				<tr>
 					<th scope="row">One payout per bank account</th>
 					<td>
