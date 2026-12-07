@@ -15,3 +15,6 @@ require_once get_template_directory() . '/includes/lib/daily-limit.php';
 require_once get_template_directory() . '/includes/lib/flow-guard.php';
 require_once get_template_directory() . '/includes/lib/identity-prefill.php';
 require_once get_template_directory() . '/includes/lib/backfill-claim-photos.php';
+if ( is_admin() ) {
+	require_once get_template_directory() . '/includes/lib/promo-report.php';
+}
