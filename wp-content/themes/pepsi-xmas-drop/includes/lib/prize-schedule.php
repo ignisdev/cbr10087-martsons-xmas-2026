@@ -20,9 +20,10 @@ defined( 'ABSPATH' ) || exit;
  * (expired-unwon or future) is re-spread across the remaining campaign, and the
  * tier is topped up (or trimmed) to `count − claimed`.
  *
- * The daily rollover cron is OFF by default: slot times come from the imported
- * prize CSV and must stay as approved. Re-enable with
- * add_filter( 'pf_prize_rollover_enabled', '__return_true' ).
+ * Build/rebalance re-spreads future slots too, so don't run it after a CSV
+ * import. pf_prize_reseed_expired() is the narrow one: it only moves slots
+ * whose claim window passed unwon, and can run daily (toggle on PF Debug,
+ * OFF by default; the pf_prize_rollover_enabled filter overrides it).
  */
 
 const PF_PRIZE_ROLLOVER_HOOK = 'pf_prize_schedule_rollover';
@@ -427,17 +428,149 @@ function pf_prize_schedule_build( array $opts = [] ): array {
 	return $report;
 }
 
-// ─── Daily rollover (disabled by default) ───────────────────────────────────
-// When enabled: 06:30 site time, before the 07:00 window opens, re-spreads
-// yesterday's unwon slots (and the future ones) across what's left. Disabled
-// because it would overwrite the CSV-imported slot times; while disabled the
-// cron event is unscheduled so nothing fires at all.
+// ─── Reseed expired prizes ─────────────────────────────────────────────────
+// Only slots whose claim window has passed unwon are moved. Claimed, live,
+// reserved and future slots keep their times (future ones stay as imported).
+// Each expired slot goes to a free minute — never a minute any other slot of
+// this competition already sits on — inside the daily hours, between now and
+// the competition end minus one claim window. Prize counts never change.
 
-function pf_prize_rollover_enabled(): bool {
-	return (bool) apply_filters( 'pf_prize_rollover_enabled', false );
+/** Unix timestamp → minute index on the timeline, or -1 if it's off it. */
+function pf_prize_timeline_index( array $timeline, int $ts ): int {
+	$offset = 0;
+	foreach ( $timeline['segments'] as [ $start, $len ] ) {
+		if ( $ts >= $start && $ts < $start + $len * 60 ) {
+			return $offset + intdiv( $ts - $start, 60 );
+		}
+		$offset += $len;
+	}
+	return -1;
 }
 
-add_action( 'init', function () {
+/**
+ * @param array $opts competition_id?, dry_run?, trigger?
+ * @return array{ok: bool, dry_run: bool, competition_id: int, expired: int, moved: int, moves: array, by_day: array, error?: string, from?: string, to?: string}
+ */
+function pf_prize_reseed_expired( array $opts = [] ): array {
+	global $wpdb;
+	$table          = $wpdb->prefix . 'bpm_prize_entries';
+	$competition_id = (int) ( $opts['competition_id'] ?? ( function_exists( 'pf_resolve_competition_id' ) ? pf_resolve_competition_id() : 0 ) );
+	$dry_run        = ! empty( $opts['dry_run'] );
+	$trigger        = (string) ( $opts['trigger'] ?? 'manual' );
+	$report         = [ 'ok' => false, 'dry_run' => $dry_run, 'competition_id' => $competition_id, 'expired' => 0, 'moved' => 0, 'moves' => [], 'by_day' => [] ];
+
+	if ( $competition_id <= 0 ) {
+		return [ 'error' => 'No competition resolved (set the active competition in BPM).' ] + $report;
+	}
+	$dates = pf_prize_competition_dates( $competition_id );
+	if ( ! $dates ) {
+		return [ 'error' => "Competition {$competition_id} has no start/end dates." ] + $report;
+	}
+
+	$tz      = wp_timezone();
+	$now     = new DateTimeImmutable( 'now', $tz );
+	$start   = new DateTimeImmutable( $dates['start'], $tz );
+	$end     = new DateTimeImmutable( $dates['end'], $tz );
+	$window  = function_exists( 'pf_prize_window_minutes' ) ? pf_prize_window_minutes( $competition_id ) : 10;
+	$now_sql = $now->format( 'Y-m-d H:i:s' );
+	// A slot is dead once its claim window has closed: reservation only looks
+	// back $window minutes from now.
+	$dead_before = $now->modify( "-{$window} minutes" )->format( 'Y-m-d H:i:s' );
+
+	$expired = (array) $wpdb->get_results( $wpdb->prepare(
+		"SELECT id, prize_post_id, prize_type, date_available FROM {$table}
+		 WHERE competition_id = %d AND claimed = 0 AND date_available < %s
+		   AND ( reservation_expires_at IS NULL OR reservation_expires_at < %s )
+		 ORDER BY date_available, id",
+		$competition_id, $dead_before, $now_sql
+	) );
+	$report['expired'] = count( $expired );
+	if ( ! $expired ) {
+		$report['ok'] = true;
+		return $report;
+	}
+
+	$from     = $start > $now ? $start : $now->modify( '+1 minute' );
+	$to       = $end->modify( "-{$window} minutes" );
+	$timeline = pf_prize_timeline( $from, $to );
+	$report['from'] = $from->format( 'Y-m-d H:i' );
+	$report['to']   = $to->format( 'Y-m-d H:i' );
+	if ( $timeline['minutes'] <= 0 ) {
+		return [ 'error' => 'No playable minutes left between ' . $report['from'] . ' and ' . $report['to'] . ' inside the daily hours — nothing moved.' ] + $report;
+	}
+
+	// Every minute already holding a slot (any status) is off-limits.
+	$taken = (array) $wpdb->get_col( $wpdb->prepare(
+		"SELECT date_available FROM {$table} WHERE competition_id = %d AND date_available >= %s AND date_available <= %s",
+		$competition_id, $from->format( 'Y-m-d H:i:00' ), $to->format( 'Y-m-d H:i:s' )
+	) );
+	$used = [];
+	foreach ( $taken as $d ) {
+		$i = pf_prize_timeline_index( $timeline, ( new DateTimeImmutable( (string) $d, $tz ) )->getTimestamp() );
+		if ( $i >= 0 ) {
+			$used[ $i ] = true;
+		}
+	}
+	$free = [];
+	for ( $i = 0; $i < $timeline['minutes']; $i++ ) {
+		if ( ! isset( $used[ $i ] ) ) {
+			$free[] = $i;
+		}
+	}
+	$n = count( $expired );
+	if ( count( $free ) < $n ) {
+		return [ 'error' => sprintf( '%d expired slot(s) but only %d free minute(s) left — nothing moved.', $n, count( $free ) ) ] + $report;
+	}
+
+	// Stratified over the free minutes: one pick per equal block, so moved
+	// prizes spread across the rest of the campaign rather than bunching up.
+	$block = count( $free ) / $n;
+	$dates_sql = [];
+	for ( $k = 0; $k < $n; $k++ ) {
+		$lo          = (int) floor( $k * $block );
+		$hi          = max( $lo, (int) floor( ( $k + 1 ) * $block ) - 1 );
+		$dates_sql[] = wp_date( 'Y-m-d H:i:00', pf_prize_timeline_ts( $timeline, $free[ random_int( $lo, $hi ) ] ), $tz );
+	}
+	shuffle( $dates_sql );
+
+	foreach ( $expired as $k => $row ) {
+		$new = $dates_sql[ $k ];
+		$report['moves'][] = [ 'id' => (int) $row->id, 'type' => (string) $row->prize_type, 'from' => (string) $row->date_available, 'to' => $new ];
+		$day = substr( $new, 0, 10 );
+		$report['by_day'][ $day ][ (string) $row->prize_type ] = ( $report['by_day'][ $day ][ (string) $row->prize_type ] ?? 0 ) + 1;
+		if ( ! $dry_run ) {
+			pf_prize_move_slot( (int) $row->id, (int) $row->prize_post_id, $new );
+		}
+	}
+	ksort( $report['by_day'] );
+	$report['ok']    = true;
+	$report['moved'] = $dry_run ? 0 : $n;
+
+	if ( ! $dry_run && class_exists( 'BPM_Audit_Logger' ) ) {
+		BPM_Audit_Logger::log(
+			$competition_id,
+			'pf_prize_reseeded_expired',
+			sprintf( 'Reseeded %d expired prize slot(s) (%s).', $n, $trigger ),
+			'info',
+			[ 'trigger' => $trigger, 'moves' => $report['moves'], 'from' => $report['from'], 'to' => $report['to'], 'user_id' => get_current_user_id() ]
+		);
+	}
+	return $report;
+}
+
+// ─── Auto reseed (daily cron, off by default) ───────────────────────────────
+// Toggled on Settings → PF Debug → Prize schedule. When on: 06:30 site time,
+// before the 07:00 window opens, runs pf_prize_reseed_expired(). While off the
+// cron event is unscheduled so nothing fires at all.
+
+const PF_PRIZE_AUTO_RESEED_OPTION = 'pf_prize_auto_reseed';
+
+function pf_prize_rollover_enabled(): bool {
+	return (bool) apply_filters( 'pf_prize_rollover_enabled', (bool) get_option( PF_PRIZE_AUTO_RESEED_OPTION, false ) );
+}
+
+/** Schedule or clear the daily cron to match the toggle. */
+function pf_prize_rollover_sync_cron(): void {
 	$next = wp_next_scheduled( PF_PRIZE_ROLLOVER_HOOK );
 	if ( ! pf_prize_rollover_enabled() ) {
 		if ( $next ) {
@@ -449,7 +582,8 @@ add_action( 'init', function () {
 		$first = new DateTimeImmutable( 'tomorrow 06:30', wp_timezone() );
 		wp_schedule_event( $first->getTimestamp(), 'daily', PF_PRIZE_ROLLOVER_HOOK );
 	}
-} );
+}
+add_action( 'init', 'pf_prize_rollover_sync_cron' );
 
 add_action( PF_PRIZE_ROLLOVER_HOOK, function () {
 	if ( ! pf_prize_rollover_enabled() ) {
@@ -462,12 +596,45 @@ add_action( PF_PRIZE_ROLLOVER_HOOK, function () {
 	}
 	$now = current_time( 'mysql' );
 	if ( $now < $dates['start'] || $now > $dates['end'] ) {
-		return; // only roll over while the campaign is running
+		return; // only reseed while the campaign is running
 	}
-	$report = pf_prize_schedule_build( [ 'competition_id' => $cid, 'trigger' => 'cron_rollover' ] );
+	$report = pf_prize_reseed_expired( [ 'competition_id' => $cid, 'trigger' => 'cron' ] );
 	if ( empty( $report['ok'] ) ) {
-		error_log( 'PF prize rollover failed: ' . (string) ( $report['error'] ?? 'unknown' ) );
+		error_log( 'PF prize auto reseed failed: ' . (string) ( $report['error'] ?? 'unknown' ) );
+		if ( class_exists( 'BPM_Audit_Logger' ) ) {
+			BPM_Audit_Logger::log( $cid, 'pf_prize_reseed_failed', 'Auto reseed: ' . (string) ( $report['error'] ?? 'unknown' ), 'error', [ 'expired' => $report['expired'] ] );
+		}
 	}
+} );
+
+add_action( 'admin_post_pf_prize_auto_reseed', function () {
+	if ( ! current_user_can( 'manage_options' ) ) {
+		wp_die( esc_html__( 'Insufficient permissions.' ) );
+	}
+	check_admin_referer( 'pf_prize_auto_reseed' );
+	$on = ! empty( $_POST['pf_enable'] );
+	update_option( PF_PRIZE_AUTO_RESEED_OPTION, $on ? 1 : 0 );
+	pf_prize_rollover_sync_cron();
+	if ( class_exists( 'BPM_Audit_Logger' ) ) {
+		$cid = function_exists( 'pf_resolve_competition_id' ) ? pf_resolve_competition_id() : 0;
+		BPM_Audit_Logger::log( $cid, 'pf_prize_auto_reseed_toggled', 'Auto reseed of expired prizes turned ' . ( $on ? 'ON' : 'OFF' ) . '.', 'info', [ 'enabled' => $on, 'effective' => pf_prize_rollover_enabled(), 'user_id' => get_current_user_id() ] );
+	}
+	wp_safe_redirect( admin_url( 'options-general.php?page=pf-debug#pf-prize-reseed' ) );
+	exit;
+} );
+
+add_action( 'admin_post_pf_prize_reseed_expired', function () {
+	if ( ! current_user_can( 'manage_options' ) ) {
+		wp_die( esc_html__( 'Insufficient permissions.' ) );
+	}
+	check_admin_referer( 'pf_prize_reseed_expired' );
+	$report = pf_prize_reseed_expired( [
+		'dry_run' => sanitize_key( (string) ( $_POST['pf_mode'] ?? 'preview' ) ) !== 'apply',
+		'trigger' => 'admin',
+	] );
+	set_transient( 'pf_prize_reseed_report_' . get_current_user_id(), $report, 10 * MINUTE_IN_SECONDS );
+	wp_safe_redirect( admin_url( 'options-general.php?page=pf-debug#pf-prize-reseed' ) );
+	exit;
 } );
 
 // ─── Admin: Settings → PF Debug "Prize schedule" section ───────────────────
@@ -692,6 +859,87 @@ function pf_prize_schedule_admin_render(): void {
 		</p>
 	</form>
 
+	<?php
+	$reseed_key    = 'pf_prize_reseed_report_' . get_current_user_id();
+	$reseed_report = get_transient( $reseed_key );
+	delete_transient( $reseed_key );
+	$auto_on       = pf_prize_rollover_enabled();
+	$auto_opt      = (bool) get_option( PF_PRIZE_AUTO_RESEED_OPTION, false );
+	$next_run      = wp_next_scheduled( PF_PRIZE_ROLLOVER_HOOK );
+	?>
+	<h3 id="pf-prize-reseed">Reseed expired prizes</h3>
+	<p class="description" style="max-width: 700px;">
+		Moves only prizes whose claim window has passed without a winner. Claimed, live and future prizes keep their times.
+		Each one goes to a random free minute (no two prizes share a minute) between now and the competition end, inside
+		<?php echo esc_html( $hours['start'] . '–' . $hours['end'] ); ?>, spread evenly. Prize counts don't change.
+	</p>
+	<form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>">
+		<input type="hidden" name="action" value="pf_prize_auto_reseed">
+		<?php wp_nonce_field( 'pf_prize_auto_reseed' ); ?>
+		<p>
+			Auto reseed (daily at 06:30, while the competition is running):
+			<strong><?php echo $auto_on ? 'ON' : 'OFF'; ?></strong>
+			<?php if ( $auto_on && $next_run ) : ?>
+				— next run <?php echo esc_html( wp_date( 'Y-m-d H:i', $next_run ) ); ?>
+			<?php endif; ?>
+			<?php if ( $auto_on !== $auto_opt ) : ?>
+				<em>(forced <?php echo $auto_on ? 'on' : 'off'; ?> by the <code>pf_prize_rollover_enabled</code> filter)</em>
+			<?php endif; ?>
+			<?php if ( $auto_opt ) : ?>
+				<button type="submit" class="button" name="pf_enable" value="0">Turn off</button>
+			<?php else : ?>
+				<button type="submit" class="button" name="pf_enable" value="1"
+					onclick="return confirm('Turn on the daily auto reseed of expired prizes?');">Turn on</button>
+			<?php endif; ?>
+		</p>
+	</form>
+	<?php if ( is_array( $reseed_report ) ) : ?>
+		<div class="notice <?php echo ! empty( $reseed_report['ok'] ) ? 'notice-info' : 'notice-error'; ?>" style="padding: 8px 12px;">
+			<?php if ( empty( $reseed_report['ok'] ) ) : ?>
+				<p><strong>Failed:</strong> <?php echo esc_html( (string) ( $reseed_report['error'] ?? 'unknown' ) ); ?></p>
+			<?php elseif ( ! $reseed_report['expired'] ) : ?>
+				<p>No expired prizes — nothing to reseed.</p>
+			<?php else : ?>
+				<p><strong><?php echo ! empty( $reseed_report['dry_run'] )
+					? esc_html( sprintf( 'Preview (nothing written): %d expired prize(s) would move', (int) $reseed_report['expired'] ) )
+					: esc_html( sprintf( 'Reseeded %d expired prize(s)', (int) $reseed_report['moved'] ) ); ?></strong>
+					— into <?php echo esc_html( $reseed_report['from'] . ' → ' . $reseed_report['to'] ); ?></p>
+				<details><summary>Moves (<?php echo count( (array) $reseed_report['moves'] ); ?>)</summary>
+					<table class="widefat striped" style="max-width: 600px;">
+						<thead><tr><th>Slot</th><th>prize_type</th><th>Was</th><th>Now</th></tr></thead>
+						<tbody>
+						<?php foreach ( (array) $reseed_report['moves'] as $m ) : ?>
+							<tr><td><?php echo (int) $m['id']; ?></td><td><code><?php echo esc_html( $m['type'] ); ?></code></td>
+								<td><?php echo esc_html( $m['from'] ); ?></td><td><?php echo esc_html( $m['to'] ); ?></td></tr>
+						<?php endforeach; ?>
+						</tbody>
+					</table>
+				</details>
+				<details><summary>Per-day (<?php echo count( (array) $reseed_report['by_day'] ); ?> days)</summary>
+					<table class="widefat striped" style="max-width: 500px;">
+						<thead><tr><th>Day</th><?php foreach ( array_keys( pf_prize_pool() ) as $type ) : ?><th><?php echo esc_html( $type ); ?></th><?php endforeach; ?></tr></thead>
+						<tbody>
+						<?php foreach ( (array) $reseed_report['by_day'] as $day => $counts ) : ?>
+							<tr><td><?php echo esc_html( $day ); ?></td>
+							<?php foreach ( array_keys( pf_prize_pool() ) as $type ) : ?><td><?php echo (int) ( $counts[ $type ] ?? 0 ); ?></td><?php endforeach; ?>
+							</tr>
+						<?php endforeach; ?>
+						</tbody>
+					</table>
+				</details>
+			<?php endif; ?>
+		</div>
+	<?php endif; ?>
+	<form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>" style="margin-bottom: 2em;">
+		<input type="hidden" name="action" value="pf_prize_reseed_expired">
+		<?php wp_nonce_field( 'pf_prize_reseed_expired' ); ?>
+		<p>
+			<button type="submit" class="button" name="pf_mode" value="preview">Preview expired reseed</button>
+			<button type="submit" class="button button-primary" name="pf_mode" value="apply"
+				onclick="return confirm('Move every expired, unwon prize to a new future time now?');">Reseed expired now</button>
+		</p>
+	</form>
+
 	<?php if ( is_array( $report ) ) : ?>
 		<div class="notice <?php echo ! empty( $report['ok'] ) ? 'notice-info' : 'notice-error'; ?>" style="padding: 8px 12px;">
 			<?php if ( empty( $report['ok'] ) ) : ?>
@@ -739,8 +987,8 @@ function pf_prize_schedule_admin_render(): void {
 		<p class="description">
 			Without wipe this rebalances: claimed and currently-live slots are untouched; every other unclaimed slot is
 			re-spread across the remaining campaign and each tier is topped up to its target. This overwrites slot
-			times, so don't run it after a CSV import. The nightly rollover is
-			<strong><?php echo pf_prize_rollover_enabled() ? 'ON (06:30 daily)' : 'OFF'; ?></strong>.
+			times — future ones included — so don't run it after a CSV import. To move only expired prizes, use
+			<a href="#pf-prize-reseed">Reseed expired prizes</a> above.
 		</p>
 	</form>
 	<?php
