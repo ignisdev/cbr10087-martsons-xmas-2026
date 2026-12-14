@@ -28,6 +28,8 @@ const PF_PLE_BODY_OPTION    = 'pf_ple_body';
 const PF_PLE_SENT_OPTION    = 'pf_ple_sent_log';
 const PF_PLE_TTL_DAYS       = 14;
 const PF_PLE_BATCH          = 5;
+/** Claims before this were unaffected by the redirect bug (all accounted for) — never listed. */
+const PF_PLE_FROM           = '2026-12-11 00:00:00';
 
 /** Promo name used in the default copy. The only per-site difference in this file. */
 function pf_ple_promo_name(): string {
@@ -179,8 +181,8 @@ function pf_ple_prize_phrase( string $prize_type ): string {
 }
 
 /**
- * Stuck cash winners: v2 recipient, no payout, pending/failed, claimed > 2h
- * ago (newer claims may still be onboarding now the redirect is fixed).
+ * Stuck cash winners: v2 recipient, no payout, pending/failed, claimed on or
+ * after PF_PLE_FROM and > 2h ago (newer claims may still be onboarding now the redirect is fixed).
  * Never returns payout_blocked / cop_blocked / account_rejected / paid rows.
  *
  * @param int[] $ids Restrict to these prize entry ids.
@@ -201,8 +203,9 @@ function pf_ple_candidates( array $ids = [], string $since = '' ): array {
 		"stripe_payout_status IN ( 'pending', 'failed' )",
 		'claimed = 1',
 		'claimed_at < DATE_SUB( NOW(), INTERVAL 2 HOUR )',
+		'claimed_at >= %s',
 	];
-	$params = [];
+	$params = [ PF_PLE_FROM ];
 	if ( $since !== '' && strtotime( $since ) !== false ) {
 		$where[]  = 'claimed_at >= %s';
 		$params[] = gmdate( 'Y-m-d H:i:s', strtotime( $since ) );
@@ -215,7 +218,7 @@ function pf_ple_candidates( array $ids = [], string $since = '' ): array {
 	$sql = "SELECT id, competition_id, prize_type, claimed_by_email, claimed_by_name, gravity_form_entry_id,
 	               stripe_account_id_v2, stripe_payout_status, claimed_at
 	        FROM {$table} WHERE " . implode( ' AND ', $where ) . ' ORDER BY claimed_at ASC, id ASC';
-	return (array) ( $params ? $wpdb->get_results( $wpdb->prepare( $sql, $params ), ARRAY_A ) : $wpdb->get_results( $sql, ARRAY_A ) );
+	return (array) $wpdb->get_results( $wpdb->prepare( $sql, $params ), ARRAY_A );
 }
 
 // ── Sending + sent log ───────────────────────────────────────────────────────
@@ -462,7 +465,7 @@ function pf_ple_render_page(): void {
 	?>
 	<div class="wrap">
 		<h1>Prize Link Emails</h1>
-		<p>Cash winners who were never shown the Stripe bank-details step. Each one is emailed a personal link (valid <?php echo (int) PF_PLE_TTL_DAYS; ?> days) to add their bank account — they are then paid automatically.</p>
+		<p>Cash winners since <?php echo esc_html( mysql2date( 'j F Y', PF_PLE_FROM ) ); ?> who were never shown the Stripe bank-details step. Each one is emailed a personal link (valid <?php echo (int) PF_PLE_TTL_DAYS; ?> days) to add their bank account — they are then paid automatically.</p>
 
 		<?php foreach ( $notices as $notice ) : ?>
 			<div class="notice notice-<?php echo esc_attr( $notice[0] ); ?>"><p><?php echo esc_html( $notice[1] ); ?></p></div>
