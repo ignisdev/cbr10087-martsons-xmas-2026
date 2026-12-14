@@ -72,12 +72,18 @@ function pf_ple_body_has_link_tag( string $body ): bool {
 	return (bool) preg_match( '/\{\s*prize[ _]?(button|link)\s*\}/i', $body );
 }
 
-/** Bulletproof "Claim my prize" button (black, white outline, Pepsi corners) + a plain fallback link. */
+/**
+ * "Claim my prize" button matching the theme's .pepsi-pill-button: the gold
+ * button_graphic.png (--pf-button-bg) with black uppercase text. A solid gold
+ * fills in where a client drops background images (Outlook desktop). Followed
+ * by a plain fallback link.
+ */
 function pf_ple_button_html( string $url ): string {
 	$href = esc_url( $url );
+	$img  = esc_url( get_template_directory_uri() . '/src/images/marstons/3x/button_graphic.png' );
 	return '<table role="presentation" border="0" cellpadding="0" cellspacing="0" style="margin:8px 0;"><tr>'
-		. '<td bgcolor="#000000" style="border:2px solid #ffffff;border-radius:20px 0 20px 0;">'
-		. '<a href="' . $href . '" target="_blank" style="display:inline-block;padding:14px 32px;font-family:sans-serif;font-size:16px;font-weight:bold;letter-spacing:1px;color:#ffffff;text-decoration:none;">CLAIM MY PRIZE</a>'
+		. '<td width="240" height="50" align="center" bgcolor="#e0a948" background="' . $img . '" style="width:240px;height:50px;background:#e0a948 url(' . $img . ') center / 100% 100% no-repeat;background-size:100% 100%;border-radius:12px;mso-line-height-rule:exactly;">'
+		. '<a href="' . $href . '" target="_blank" style="display:block;width:240px;line-height:50px;text-align:center;font-family:\'PepsiOwners-Compressed\',Arial,sans-serif;font-size:18px;font-weight:bold;letter-spacing:0.05em;color:#000000;text-decoration:none;">CLAIM MY PRIZE</a>'
 		. '</td></tr></table>'
 		. '<p style="font-size:12px;">Button not working? Copy this link into your browser:<br>'
 		. '<a href="' . $href . '" style="color:#ffffff;text-decoration:underline;word-break:break-all;">' . esc_html( $url ) . '</a></p>';
