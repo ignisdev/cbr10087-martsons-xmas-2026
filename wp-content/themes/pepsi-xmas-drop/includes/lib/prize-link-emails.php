@@ -189,7 +189,8 @@ function pf_ple_prize_phrase( string $prize_type ): string {
 /**
  * Stuck cash winners: v2 recipient, no payout, pending/failed, claimed on or
  * after PF_PLE_FROM and > 2h ago (newer claims may still be onboarding now the redirect is fixed).
- * Never returns payout_blocked / cop_blocked / account_rejected / paid rows.
+ * Never returns payout_blocked / cop_blocked / account_rejected / paid rows,
+ * or repeat names (pf_ple_repeat_names()).
  *
  * @param int[] $ids Restrict to these prize entry ids.
  */
@@ -224,7 +225,56 @@ function pf_ple_candidates( array $ids = [], string $since = '' ): array {
 	$sql = "SELECT id, competition_id, prize_type, claimed_by_email, claimed_by_name, gravity_form_entry_id,
 	               stripe_account_id_v2, stripe_payout_status, claimed_at
 	        FROM {$table} WHERE " . implode( ' AND ', $where ) . ' ORDER BY claimed_at ASC, id ASC';
-	return (array) $wpdb->get_results( $wpdb->prepare( $sql, $params ), ARRAY_A );
+	$rows    = (array) $wpdb->get_results( $wpdb->prepare( $sql, $params ), ARRAY_A );
+	$repeats = pf_ple_repeat_names();
+	return array_values( array_filter( $rows, static fn( $r ) => ! isset( $repeats[ (int) $r['id'] ] ) ) );
+}
+
+/** Lower-case, single-spaced "first last" — '' when there's nothing to compare. */
+function pf_ple_name_key( string $name ): string {
+	return strtolower( trim( (string) preg_replace( '/\s+/', ' ', $name ) ) );
+}
+
+/**
+ * Repeat winners: a later cash claim (on/after PF_PLE_FROM) under the same
+ * first + last name as an earlier one. Only the earliest claim per name is
+ * listed / emailed. Compared across every claim since PF_PLE_FROM, paid or
+ * not, so a repeat stays hidden after the first win is paid.
+ *
+ * @return array<int,array{keep:int,name:string,email:string,claimed_at:string}>  repeat entry id => info
+ */
+function pf_ple_repeat_names(): array {
+	static $cache = null;
+	if ( $cache !== null ) {
+		return $cache;
+	}
+	global $wpdb;
+	$table = $wpdb->prefix . 'bpm_prize_entries';
+	$rows  = (array) $wpdb->get_results( $wpdb->prepare(
+		"SELECT id, claimed_by_name, claimed_by_email, claimed_at FROM {$table}
+		 WHERE prize_type LIKE 'cash%%' AND claimed = 1 AND claimed_at >= %s
+		 ORDER BY claimed_at ASC, id ASC",
+		PF_PLE_FROM
+	), ARRAY_A );
+	$first = [];
+	$cache = [];
+	foreach ( $rows as $r ) {
+		$key = pf_ple_name_key( (string) $r['claimed_by_name'] );
+		if ( $key === '' || strpos( $key, ' ' ) === false ) {
+			continue; // need both a first and a last name to call it a match
+		}
+		if ( ! isset( $first[ $key ] ) ) {
+			$first[ $key ] = (int) $r['id'];
+			continue;
+		}
+		$cache[ (int) $r['id'] ] = [
+			'keep'       => $first[ $key ],
+			'name'       => (string) $r['claimed_by_name'],
+			'email'      => (string) $r['claimed_by_email'],
+			'claimed_at' => (string) $r['claimed_at'],
+		];
+	}
+	return $cache;
 }
 
 // ── Sending + sent log ───────────────────────────────────────────────────────
@@ -523,6 +573,26 @@ function pf_ple_render_page(): void {
 				<span id="pf-ple-progress" class="description" style="margin-left:8px"></span>
 			</p>
 			<p class="description">Sends <?php echo (int) PF_PLE_BATCH; ?> at a time. If you leave the page mid-way, anything not sent stays "Not emailed" — just send again.</p>
+		<?php endif; ?>
+
+		<?php $repeats = pf_ple_repeat_names(); if ( $repeats ) : ?>
+			<details style="margin:12px 0;max-width:1200px">
+				<summary><strong><?php echo count( $repeats ); ?></strong> repeat name(s) hidden — same first and last name as an earlier claim, which is the one listed.</summary>
+				<table class="widefat striped" style="margin-top:8px">
+					<thead><tr><th>Hidden entry</th><th>Name</th><th>Email address</th><th>Claimed</th><th>Earlier entry kept</th></tr></thead>
+					<tbody>
+					<?php foreach ( $repeats as $rid => $rep ) : ?>
+						<tr>
+							<td><?php echo (int) $rid; ?></td>
+							<td><?php echo esc_html( $rep['name'] ); ?></td>
+							<td><?php echo esc_html( $rep['email'] ); ?></td>
+							<td><?php echo esc_html( mysql2date( 'j M H:i', $rep['claimed_at'] ) ); ?></td>
+							<td><?php echo (int) $rep['keep']; ?></td>
+						</tr>
+					<?php endforeach; ?>
+					</tbody>
+				</table>
+			</details>
 		<?php endif; ?>
 
 		<form method="post" style="margin-top:8px">
