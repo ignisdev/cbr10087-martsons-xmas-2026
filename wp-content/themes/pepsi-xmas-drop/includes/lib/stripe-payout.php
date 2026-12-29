@@ -1297,10 +1297,32 @@ function pf_normalize_holder_name( string $name ): string {
 const PF_PAYOUT_DEDUPE_OPTION          = 'pf_payout_dedupe_enabled';
 const PF_PAYOUT_BLOCKLIST_NAMES_OPTION = 'pf_payout_blocklist_names';
 const PF_PAYOUT_BLOCKLIST_EMAILS_OPTION = 'pf_payout_blocklist_emails';
+const PF_PAYOUT_NAME_DEDUPE_OPTION     = 'pf_payout_name_dedupe_enabled';
 
 /** One cash payout per bank account for the whole campaign. Default ON. */
 function pf_payout_dedupe_enabled(): bool {
 	return get_option( PF_PAYOUT_DEDUPE_OPTION, '1' ) === '1';
+}
+
+/**
+ * One cash payout per bank holder name for the whole campaign. Default ON.
+ * Repeat winners rotate emails, IPs and bank accounts, but CoP ties each
+ * account to its real holder name, so the name is the stable identity.
+ */
+function pf_payout_name_dedupe_enabled(): bool {
+	return get_option( PF_PAYOUT_NAME_DEDUPE_OPTION, '1' ) === '1';
+}
+
+/**
+ * Holder name normalised for the same-name payout rule: the usual
+ * pf_normalize_holder_name() plus leading titles stripped, so
+ * "MR. John  Smith" and "john smith" compare equal. Deliberately no fuzzy
+ * matching (initials, middle names) — a false hit holds an honest winner.
+ */
+function pf_normalize_holder_name_for_dedupe( string $name ): string {
+	$n = pf_normalize_holder_name( $name );
+	$n = (string) preg_replace( '/^(?:(?:mr|mrs|ms|miss|mx|dr)\s+)+/', '', $n );
+	return trim( $n );
 }
 
 /** @return string[] normalised blocked holder names */
@@ -1383,12 +1405,48 @@ function pf_v2_find_paid_duplicate( int $prize_entry_id, array $identity ): int 
 }
 
 /**
+ * Finds another prize entry already paid (has an OutboundPayment ID) to the
+ * same bank holder name, whatever the account. Catches a repeat winner who
+ * opens a new bank account for each claim.
+ *
+ * @return int the earlier paid entry's ID, or 0 if none.
+ */
+function pf_v2_find_paid_name_duplicate( int $prize_entry_id, string $holder_name ): int {
+	$needle = pf_normalize_holder_name_for_dedupe( $holder_name );
+	if ( $needle === '' ) {
+		return 0;
+	}
+	if ( ! function_exists( 'pf_bpm_prize_has_column' ) || ! pf_bpm_prize_has_column( 'stripe_bank_holder_name' ) ) {
+		return 0;
+	}
+
+	global $wpdb;
+	$table = $wpdb->prefix . 'bpm_prize_entries';
+	$rows  = $wpdb->get_results( $wpdb->prepare(
+		"SELECT id, stripe_bank_holder_name
+		 FROM {$table}
+		 WHERE id != %d
+		   AND stripe_outbound_payment_id IS NOT NULL AND stripe_outbound_payment_id != ''
+		   AND stripe_bank_holder_name IS NOT NULL AND stripe_bank_holder_name != ''
+		 ORDER BY id ASC",
+		$prize_entry_id
+	) );
+
+	foreach ( (array) $rows as $row ) {
+		if ( pf_normalize_holder_name_for_dedupe( (string) $row->stripe_bank_holder_name ) === $needle ) {
+			return (int) $row->id;
+		}
+	}
+	return 0;
+}
+
+/**
  * Decides whether this payout must be withheld. Checked inside
  * pf_v2_execute_payout() so every trigger path (browser return, refresh,
  * webhook) passes through the same gate before an OutboundPayment exists.
  *
  * @return array{reason: string, duplicate_of: int} reason '' = not blocked;
- *   otherwise 'duplicate_bank' | 'blocked_name' | 'blocked_email'.
+ *   otherwise 'duplicate_bank' | 'duplicate_name' | 'blocked_name' | 'blocked_email'.
  */
 function pf_v2_payout_block_reason( int $prize_entry_id, array $identity ): array {
 	$holder_norm = pf_normalize_holder_name( (string) ( $identity['holder_name'] ?? '' ) );
@@ -1410,6 +1468,13 @@ function pf_v2_payout_block_reason( int $prize_entry_id, array $identity ): arra
 		$dup = pf_v2_find_paid_duplicate( $prize_entry_id, $identity );
 		if ( $dup > 0 ) {
 			return [ 'reason' => 'duplicate_bank', 'duplicate_of' => $dup ];
+		}
+	}
+
+	if ( pf_payout_name_dedupe_enabled() ) {
+		$dup = pf_v2_find_paid_name_duplicate( $prize_entry_id, (string) ( $identity['holder_name'] ?? '' ) );
+		if ( $dup > 0 ) {
+			return [ 'reason' => 'duplicate_name', 'duplicate_of' => $dup ];
 		}
 	}
 	return [ 'reason' => '', 'duplicate_of' => 0 ];

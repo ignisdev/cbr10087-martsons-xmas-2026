@@ -205,6 +205,15 @@ add_action( 'admin_init', function () {
 			'default'           => '1',
 		]
 	);
+	register_setting(
+		'pf_debug_settings',
+		'pf_payout_name_dedupe_enabled',
+		[
+			'type'              => 'string',
+			'sanitize_callback' => static fn( $v ) => empty( $v ) ? '0' : '1',
+			'default'           => '1',
+		]
+	);
 	$textarea_lines = static function ( $v ): string {
 		$lines = preg_split( '/[\r\n]+/', (string) $v ) ?: [];
 		$lines = array_filter( array_map( static fn( $l ) => sanitize_text_field( trim( $l ) ), $lines ) );
@@ -327,6 +336,25 @@ function pf_debug_admin_render(): void {
 						<p class="description">
 							Blocked entries get <code>stripe_payout_status = payout_blocked</code> and the winner sees the
 							generic “payment under review” page. Release one by resetting its status to <code>pending</code>.
+						</p>
+					</td>
+				</tr>
+				<tr>
+					<th scope="row">One payout per bank holder name</th>
+					<td>
+						<label>
+							<input
+								type="checkbox"
+								name="pf_payout_name_dedupe_enabled"
+								value="1"
+								<?php checked( get_option( 'pf_payout_name_dedupe_enabled', '1' ) === '1' ); ?>
+							>
+							Block a cash payout when the name given to Stripe with the bank details has already been paid this campaign, whatever the bank account.
+						</label>
+						<p class="description">
+							Case, punctuation, extra spaces and leading titles (Mr, Mrs, Ms, Miss, Mx, Dr) are ignored; initials and middle names are not matched.
+							Blocked entries get <code>stripe_payout_status = payout_blocked</code> (audit reason <code>duplicate_name</code>).
+							To pay a genuine second winner with the same name, untick this, reset the entry to <code>pending</code> and replay, then tick it again.
 						</p>
 					</td>
 				</tr>
